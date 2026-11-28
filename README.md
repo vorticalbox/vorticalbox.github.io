@@ -7,12 +7,15 @@ My blog. Posts are markdown files in git, and the site is static HTML generated 
 ## Layout
 
 ```
-AGENTS.md         writing tells to avoid when drafting a post
-posts/            one .md file per post (frontmatter + markdown)
-scripts/build.mjs builds dist/ from posts/ + src/blog.css
-src/blog.css      shared styles for home page and post pages
-.github/workflows/ deploy.yml (publish), ci.yml (build on PRs)
-dist/             generated output (gitignored, built in CI)
+AGENTS.md           writing tells to avoid when drafting a post
+posts/              one .md file per post (frontmatter + markdown)
+scripts/build.mjs   builds dist/ from posts/, src/pages/, src/assets/ and src/blog.css
+src/templates.mjs   HTML templates (home, post, page, tags, RSS)
+src/blog.css        shared styles, including the code highlighting colours
+src/pages/          standalone pages, one .md file each (about.md -> /about/)
+src/assets/         images and other files, copied to dist/assets/
+.github/workflows/  deploy.yml (publish), ci.yml (build on PRs)
+dist/               generated output (gitignored, built in CI)
 ```
 
 ## Adding a post
@@ -41,6 +44,28 @@ Frontmatter fields:
 | `slug`        | no       | override the slug derived from the title |
 
 The URL will be `/posts/<slug>/`. The home page lists posts newest-first. `feed.xml` is an RSS feed of the latest 20.
+
+### Tags
+
+Each tag in `tags: [a, b]` gets a page at `/tags/<tag>/`, and `/tags/` lists them all with post counts. Tags on a post link to their page. Tags that slugify the same way (`Dev Ops`, `dev-ops`) share one page.
+
+### Code blocks
+
+Fenced code is highlighted at build time with [highlight.js](https://highlightjs.org/) (the `common` language set), so no JavaScript ships to the browser. Put the language after the opening fence, such as ` ```js `. A fence with no language, or one highlight.js does not know, is shown as plain text. The colours are the `.hljs-*` rules in `src/blog.css`.
+
+### Images and other files
+
+Put files in `src/assets/` and reference them from a post as `/assets/<file>`:
+
+```markdown
+![Alt text](/assets/diagram.png)
+```
+
+The build copies `src/assets/` to `dist/assets/` as is.
+
+## Pages
+
+Any `src/pages/<name>.md` becomes `/<name>/`. Frontmatter takes `title` (required), `description` and `slug`. `posts`, `tags` and `assets` are reserved. The header links to About, Tags and the RSS feed; add a page to the list at the top of `src/templates.mjs` to link it there. `src/pages/about.md` is the About page.
 
 ## Commands
 
