@@ -1,42 +1,72 @@
 #!/usr/bin/env node
 /**
- * vorticalbox.github.io — static blog builder.
+ * vorticalbox.github.io: static blog builder.
  *
- * Reads posts/*.md (frontmatter + Markdown) and writes a fully static site
- * to dist/:
+ * Reads posts/*.md and src/pages/*.md (frontmatter + Markdown) and writes a
+ * fully static site to dist/:
  *
- *   dist/index.html              home page with the post list
- *   dist/posts/<slug>/index.html one clean URL per post
- *   dist/feed.xml                RSS feed
- *   dist/blog.css                shared styles (copied from src/)
+ *   dist/index.html                home page with the post list
+ *   dist/posts/<slug>/index.html   one clean URL per post
+ *   dist/<page>/index.html         one per src/pages/<page>.md (e.g. /about/)
+ *   dist/tags/index.html           tag index
+ *   dist/tags/<tag>/index.html     posts for one tag
+ *   dist/assets/...                copied from src/assets/
+ *   dist/feed.xml                  RSS feed
+ *   dist/blog.css                  shared styles (copied from src/)
+ *
+ * HTML lives in src/templates.mjs. Fenced code is highlighted at build time
+ * with highlight.js; the token colours are in src/blog.css.
  *
  * Usage:
  *   node scripts/build.mjs           build once (used by CI)
  *   node scripts/build.mjs --watch   rebuild on change + serve at :4173
  */
-import { readFileSync, readdirSync, mkdirSync, writeFileSync, watch, statSync, rmSync } from 'node:fs';
-import { join, resolve, sep, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  readFileSync,
+  readdirSync,
+  mkdirSync,
+  writeFileSync,
+  watch,
+  statSync,
+  rmSync,
+  cpSync,
+  existsSync,
+} from 'node:fs';
+import { join, resolve, sep, dirname, basename } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import http from 'node:http';
 import { marked } from 'marked';
+import hljs from 'highlight.js/lib/common';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const postsDir = join(root, 'posts');
 const srcDir = join(root, 'src');
+const pagesDir = join(srcDir, 'pages');
+const assetsDir = join(srcDir, 'assets');
 const distDir = join(root, 'dist');
 
-const SITE = {
-  name: 'vorticalbox',
-  url: 'https://vorticalbox.github.io',
-  description: 'Notes from vorticalbox. Markdown files in git, no CMS.',
-};
+// URL prefixes the build writes itself; a page may not reuse them.
+const RESERVED_SLUGS = new Set(['posts', 'tags', 'assets']);
 
 marked.setOptions({ gfm: true, breaks: false });
+marked.use({
+  renderer: {
+    code({ text, lang }) {
+      const name = (lang || '').trim().split(/\s+/)[0];
+      const language = name && hljs.getLanguage(name) ? name : null;
+      const html = language
+        ? hljs.highlight(text, { language, ignoreIllegals: true }).value
+        : text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return `<pre><code class="hljs${language ? ` language-${language}` : ''}">${html}\n</code></pre>\n`;
+    },
+  },
+});
+
+/** Re-imported on every build so template edits show up in watch mode. */
+const loadTemplates = () =>
+  import(`${pathToFileURL(join(srcDir, 'templates.mjs')).href}?t=${Date.now()}`);
 
 // ---------- helpers ----------
-
-const esc = (s) =>
-  String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 /** Minimal frontmatter parser: `key: value` lines, `[a, b]` arrays. */
 function parseFrontmatter(raw) {
@@ -60,34 +90,16 @@ function parseFrontmatter(raw) {
   return { meta, body: raw.slice(m[0].length) };
 }
 
-function slugify(title) {
-  const base = title
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return base || 'post';
-}
+const mdFiles = (dir) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.md')).sort() : []);
 
-const fmtDate = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-  timeZone: 'UTC',
-});
-
-function loadPosts() {
-  const files = readdirSync(postsDir)
-    .filter((f) => f.endsWith('.md'))
-    .sort();
+function loadPosts({ slugify }) {
   const seen = new Map();
   const posts = [];
-  for (const file of files) {
+  for (const file of mdFiles(postsDir)) {
     const raw = readFileSync(join(postsDir, file), 'utf8');
     const { meta, body } = parseFrontmatter(raw);
     if (!meta.title || !meta.date) {
-      console.warn(`[blog] ${file}: missing title or date in frontmatter — skipping`);
+      console.warn(`[blog] ${file}: missing title or date in frontmatter, skipping`);
       continue;
     }
     let slug = meta.slug ? slugify(meta.slug) : slugify(meta.title);
@@ -109,108 +121,70 @@ function loadPosts() {
   return posts;
 }
 
-// ---------- templates ----------
-
-function head({ title, description }) {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<meta name="theme-color" content="#102c3b" />
-<meta name="description" content="${esc(description)}" />
-<link rel="stylesheet" href="/blog.css" />
-<link rel="alternate" type="application/rss+xml" title="${SITE.name}" href="/feed.xml" />
-<title>${esc(title)}</title>
-</head>`;
+/** Standalone pages: src/pages/<name>.md -> /<name>/ (or frontmatter `slug`). */
+function loadPages({ slugify }) {
+  const pages = [];
+  for (const file of mdFiles(pagesDir)) {
+    const { meta, body } = parseFrontmatter(readFileSync(join(pagesDir, file), 'utf8'));
+    const slug = slugify(meta.slug || basename(file, '.md'));
+    if (!meta.title) {
+      console.warn(`[blog] pages/${file}: missing title in frontmatter, skipping`);
+      continue;
+    }
+    if (RESERVED_SLUGS.has(slug)) {
+      throw new Error(`pages/${file}: slug "${slug}" is reserved`);
+    }
+    pages.push({ slug, title: meta.title, description: meta.description || '', bodyHtml: marked.parse(body) });
+  }
+  return pages;
 }
 
-function homePage(posts) {
-  const items = posts
-    .map(
-      (p) => `
-    <li>
-      <a href="/posts/${p.slug}/">
-        <time class="entry-date" datetime="${p.date.toISOString().slice(0, 10)}">${fmtDate.format(p.date)}</time>
-        <span class="entry-title">${esc(p.title)}</span>
-        ${p.description ? `<p class="entry-desc">${esc(p.description)}</p>` : ''}
-      </a>
-    </li>`,
-    )
-    .join('');
-  return `${head({ title: SITE.name, description: SITE.description })}
-<body>
-<main class="home">
-  <p class="eyebrow">VORTICALBOX.GITHUB.IO</p>
-  <h1>Hello, world.</h1>
-  <p class="lede">Notes I want to keep. Posts are markdown files in git, and the site is plain HTML.</p>
-  <a class="btn" href="https://github.com/vorticalbox" target="_blank" rel="noopener">GitHub <span aria-hidden="true">→</span></a>
-  ${posts.length ? `<section class="entries"><h2 class="eyebrow">Entries</h2><ul>${items}</ul></section>` : ''}
-</main>
-<footer>Vorticalbox</footer>
-</body>
-</html>
-`;
+/** Group posts by tag. Tags that slugify the same share one page. */
+function collectTags(posts, { slugify }) {
+  const bySlug = new Map();
+  for (const p of posts) {
+    for (const name of p.tags) {
+      const slug = slugify(name);
+      if (!bySlug.has(slug)) bySlug.set(slug, { name, slug, posts: [] });
+      const tag = bySlug.get(slug);
+      if (!tag.posts.includes(p)) tag.posts.push(p);
+    }
+  }
+  return [...bySlug.values()].sort((a, b) => b.posts.length - a.posts.length || a.name.localeCompare(b.name));
 }
 
-function postPage(p) {
-  const reading = Math.max(1, Math.round(p.wordCount / 200));
-  return `${head({ title: `${p.title} · ${SITE.name}`, description: p.description || SITE.description })}
-<body class="post">
-<header class="site-head"><a href="/">← all posts</a></header>
-<main class="article">
-  <p class="tags">${p.tags.map(esc).join(' · ')}</p>
-  <h1>${esc(p.title)}</h1>
-  <p class="meta"><time datetime="${p.date.toISOString().slice(0, 10)}">${fmtDate.format(p.date)}</time><span aria-hidden="true">·</span>~${reading} min read</p>
-  <div class="prose">${p.bodyHtml}</div>
-</main>
-<footer>Vorticalbox</footer>
-</body>
-</html>
-`;
-}
-
-function feedXml(posts) {
-  const items = posts
-    .map(
-      (p) => `    <item>
-      <title>${esc(p.title)}</title>
-      <link>${SITE.url}/posts/${p.slug}/</link>
-      <guid isPermaLink="true">${SITE.url}/posts/${p.slug}/</guid>
-      <pubDate>${p.date.toUTCString()}</pubDate>
-      ${p.description ? `<description>${esc(p.description)}</description>` : ''}
-    </item>`,
-    )
-    .join('\n');
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0">
-  <channel>
-    <title>${SITE.name}</title>
-    <link>${SITE.url}</link>
-    <description>${esc(SITE.description)}</description>
-    <language>en</language>
-    <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>
-${items}
-  </channel>
-</rss>
-`;
-}
+const writePage = (...segments) => {
+  const html = segments.pop();
+  const dir = join(distDir, ...segments);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'index.html'), html);
+};
 
 // ---------- build ----------
 
-function build() {
-  const posts = loadPosts();
+async function build() {
+  const t = await loadTemplates();
+  const posts = loadPosts(t);
+  const pages = loadPages(t);
+  const tags = collectTags(posts, t);
+
+  rmSync(distDir, { recursive: true, force: true });
   mkdirSync(distDir, { recursive: true });
-  rmSync(join(distDir, 'posts'), { recursive: true, force: true });
-  writeFileSync(join(distDir, 'index.html'), homePage(posts));
-  for (const p of posts) {
-    const dir = join(distDir, 'posts', p.slug);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'index.html'), postPage(p));
-  }
-  writeFileSync(join(distDir, 'feed.xml'), feedXml(posts.slice(0, 20)));
+
+  writeFileSync(join(distDir, 'index.html'), t.homePage(posts));
+  for (const p of posts) writePage('posts', p.slug, t.postPage(p));
+  for (const page of pages) writePage(page.slug, t.contentPage(page));
+  writePage('tags', t.tagsIndexPage(tags));
+  for (const tag of tags) writePage('tags', tag.slug, t.tagPage(tag));
+  writeFileSync(join(distDir, 'feed.xml'), t.feedXml(posts.slice(0, 20)));
   writeFileSync(join(distDir, 'blog.css'), readFileSync(join(srcDir, 'blog.css')));
-  console.log(`[blog] built ${posts.length} post(s) -> dist/`);
+  if (existsSync(assetsDir)) {
+    cpSync(assetsDir, join(distDir, 'assets'), {
+      recursive: true,
+      filter: (file) => basename(file) !== '.gitkeep',
+    });
+  }
+  console.log(`[blog] built ${posts.length} post(s), ${pages.length} page(s), ${tags.length} tag(s) -> dist/`);
 }
 
 // ---------- dev server (watch mode) ----------
@@ -223,6 +197,8 @@ const MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
 };
@@ -259,15 +235,15 @@ function serve(port) {
 // ---------- entrypoint ----------
 
 if (process.argv.includes('--watch')) {
-  build();
+  await build();
   serve(4173);
   let timer;
   for (const dir of [postsDir, srcDir]) {
     watch(dir, { recursive: true }, () => {
       clearTimeout(timer);
-      timer = setTimeout(() => {
+      timer = setTimeout(async () => {
         try {
-          build();
+          await build();
         } catch (err) {
           console.error('[blog] rebuild failed:', err.message);
         }
@@ -275,5 +251,5 @@ if (process.argv.includes('--watch')) {
     });
   }
 } else {
-  build();
+  await build();
 }
